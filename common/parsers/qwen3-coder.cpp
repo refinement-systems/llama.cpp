@@ -1,7 +1,8 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
-                                                              const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_qwen3_coder_impl(const common_chat_template &          tmpl,
+                                                                   const autoparser::generation_params & inputs,
+                                                                   bool is_lfm3) {
     common_chat_params data;
 
     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
@@ -18,24 +19,38 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         "</tool_call>",
     };
 
-    auto is_qwen3_coder  = !supports_reasoning;
+    auto is_qwen3_coder  = !supports_reasoning && !is_lfm3;
 
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
-        // Support both </think> and <tool_call> as reasoning end sequences.
-        // The newline variant comes first so it is included in the forced message
-        // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
-        data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
+        if (is_lfm3) {
+            // LFM3 emits </think> directly without a leading newline
+            data.thinking_end_tags = { "</think>", "<tool_call>" };
+        } else {
+            // Support both </think> and <tool_call> as reasoning end sequences.
+            // The newline variant comes first so it is included in the forced message
+            // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+            data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
+        }
         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
     }
 
-    data.message_delimiters = {
-        { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
-        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
-        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
-        { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
-        { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
-    };
+    if (is_lfm3) {
+        data.message_delimiters = {
+            { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant" },
+            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool"      },
+            { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"      },
+            { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"    },
+        };
+    } else {
+        data.message_delimiters = {
+            { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+            { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
+            { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+            { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+        };
+    }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
@@ -47,9 +62,16 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
-            if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += "\n</think>\n\n";
+            if (is_lfm3) {
+                data.generation_prompt += "<think>" + msg.reasoning_content;
+                if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+                    data.generation_prompt += "</think>";
+                }
+            } else {
+                data.generation_prompt += "<think>\n" + msg.reasoning_content;
+                if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+                    data.generation_prompt += "\n</think>\n\n";
+                }
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
@@ -74,12 +96,20 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
 
-        // The template strips the newline before </think>, so leave it out of the reasoning
-        auto think_body  = p.until_one_of({ "\n</think>", "</think>", "<tool_call>" });
-        auto think_close = p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>"));
+        // Qwen3-Coder strips the newline before </think>; LFM3 emits <think>...</think> without extra newlines.
+        auto think_body  = is_lfm3
+            ? p.until_one_of({ "</think>", "<tool_call>" })
+            : p.until_one_of({ "\n</think>", "</think>", "<tool_call>" });
+        auto think_close = is_lfm3
+            ? (p.literal("</think>") | p.peek(p.literal("<tool_call>")))
+            : (p.literal("\n</think>") | p.literal("</think>") | p.peek(p.literal("<tool_call>")));
 
-        auto reasoning_extracted = p.optional("<think>" + p.space() + p.reasoning(think_body) + think_close);
-        auto reasoning_skipped   = p.optional("<think>" + p.space() + think_body + think_close);
+        auto reasoning_extracted = is_lfm3
+            ? p.optional("<think>" + p.reasoning(think_body) + think_close)
+            : p.optional("<think>" + p.space() + p.reasoning(think_body) + think_close);
+        auto reasoning_skipped   = is_lfm3
+            ? p.optional("<think>" + think_body + think_close)
+            : p.optional("<think>" + p.space() + think_body + think_close);
 
         auto reasoning = p.eps();
         if (supports_reasoning && extract_reasoning) {
@@ -205,4 +235,14 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     }
 
     return data;
+}
+
+common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
+                                                       const autoparser::generation_params & inputs) {
+    return common_chat_params_init_qwen3_coder_impl(tmpl, inputs, /* is_lfm3 = */ false);
+}
+
+common_chat_params common_chat_params_init_lfm3(const common_chat_template &          tmpl,
+                                                const autoparser::generation_params & inputs) {
+    return common_chat_params_init_qwen3_coder_impl(tmpl, inputs, /* is_lfm3 = */ true);
 }

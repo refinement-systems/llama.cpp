@@ -1455,6 +1455,12 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_translate_gemma;
     }
 
+    // LFM3 - Qwen3-Coder-style XML tool calls with <|im_start|>tool, <additional_tools>, and newline-free <think>...</think>
+    if (is_lfm3_template(src)) {
+        LOG_DBG("Using specialized template: LFM3\n");
+        return common_chat_params_init_lfm3;
+    }
+
     // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
     if (src.find("<tool_call>") != std::string::npos &&
         src.find("<function=") != std::string::npos &&

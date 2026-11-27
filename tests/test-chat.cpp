@@ -5985,6 +5985,28 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools(deferred_tools)
             .expect_tool_calls({ { "buy", R"({"id": "blue", "qty": 2})", {} } })
             .run();
+
+        // Continuation: prefill content
+        tst.test("world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_content })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_reasoning("I'm thinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // Continuation: prefill reasoning
+        tst.test(" thinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_reasoning })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
+            .expect_reasoning("I'm thinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
     }
 
     // Thinking cases only apply to LFM2.5-8B-A1B, the one LFM2 template that emits <think>
@@ -8008,6 +8030,26 @@ static void test_template_generation_prompt() {
         inputs.add_generation_prompt = true;
         auto params = common_chat_templates_apply(tmpls.get(), inputs);
         assert_contains(params.prompt.str(), "<think>I'm\nthinking</think>");
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/LFM3.jinja");
+        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
+        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
+
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.add_generation_prompt = true;
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        bool has_tool_delim = false;
+        for (const auto & d : params.message_delimiters.delimiters) {
+            if (d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool") {
+                has_tool_delim = true;
+                break;
+            }
+        }
+        assert_equals(true, has_tool_delim);
     }
 
     {

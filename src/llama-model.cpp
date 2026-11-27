@@ -2738,6 +2738,12 @@ void llama_model::print_info() const {
             LLAMA_LOG_INFO("%s: ssm_dt_b_c_rms        = %d\n",     __func__, hparams.ssm_dt_b_c_rms);
         }
 
+        if (arch == LLM_ARCH_LFM2 ||
+                arch == LLM_ARCH_LFM2MOE ||
+                arch == LLM_ARCH_LFM3) {
+            LLAMA_LOG_INFO("%s: n_shortconv_l_cache   = %u\n",     __func__, hparams.n_shortconv_l_cache);
+        }
+
         LLAMA_LOG_INFO("%s: model type            = %s\n",     __func__, type_name().c_str());
         if (pimpl->n_elements >= 1e12) {
             LLAMA_LOG_INFO("%s: model params          = %.2f T\n", __func__, pimpl->n_elements*1e-12);

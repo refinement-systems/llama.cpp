@@ -287,6 +287,33 @@ std::string common_chat_peg_mapper::normalize_container_value(const std::string 
     return normalize_quotes_to_json(input);
 }
 
+void common_chat_peg_mapper::flush_complete_pending_tool() {
+    if (is_partial || !pending_tool_call.has_value()) {
+        return;
+    }
+    if (!pending_tool_call->name.empty()) {
+        if (!args_buffer.empty()) {
+            pending_tool_call->arguments = args_buffer;
+            args_buffer.clear();
+        }
+        if (!current_tool_partial &&
+            current_tool_args_complete_json &&
+            !closing_quote_pending &&
+            json_brace_depth(pending_tool_call->arguments) == 0) {
+            // Formats without a TOOL_CLOSE tag (e.g. functionary-v3.2, gpt-oss, ministral3, gigachat-v3)
+            // emit complete JSON via TOOL_ARGS when neither TOOL nor TOOL_ARGS is partial.
+            result.tool_calls.push_back(pending_tool_call.value());
+        }
+    }
+    pending_tool_call.reset();
+    current_tool                    = nullptr;
+    in_tool_node                    = false;
+    current_tool_partial            = false;
+    current_tool_args_complete_json = false;
+    closing_quote_pending           = false;
+    arg_count                       = 0;
+}
+
 void common_chat_peg_mapper::from_ast(const common_peg_ast_arena &    arena,
                                       const common_peg_parse_result & parse_result_arg) {
     arena.visit(parse_result_arg, [this](const common_peg_ast_node & node) { map(node); });
@@ -294,25 +321,20 @@ void common_chat_peg_mapper::from_ast(const common_peg_ast_arena &    arena,
     // During partial parsing (streaming), emit incomplete tool calls so clients receive deltas.
     // When !is_partial (finish()), drop incomplete tool calls whose tool_close never fired so
     // result.tool_calls never emits syntactically invalid unclosed JSON arguments.
-    if (pending_tool_call.has_value() && !pending_tool_call->name.empty()) {
-        if (!args_buffer.empty()) {
-            pending_tool_call->arguments = args_buffer;
-        }
-        if (is_partial) {
+    if (is_partial) {
+        if (pending_tool_call.has_value() && !pending_tool_call->name.empty()) {
+            if (!args_buffer.empty()) {
+                pending_tool_call->arguments = args_buffer;
+            }
             if (closing_quote_pending && !pending_tool_call->arguments.empty()) {
                 pending_tool_call->arguments += "\"";
             }
             result.tool_calls.push_back(pending_tool_call.value());
-        } else if (!current_tool_partial &&
-                   current_tool_args_complete_json &&
-                   !closing_quote_pending &&
-                   json_brace_depth(pending_tool_call->arguments) == 0) {
-            // Formats without a TOOL_CLOSE tag (e.g. functionary-v3.2, gpt-oss, ministral3, gigachat-v3)
-            // emit complete JSON via TOOL_ARGS when neither TOOL nor TOOL_ARGS is partial.
-            result.tool_calls.push_back(pending_tool_call.value());
+            pending_tool_call.reset();
+            current_tool = nullptr;
         }
-        pending_tool_call.reset();
-        current_tool = nullptr;
+    } else {
+        flush_complete_pending_tool();
     }
 
     // Discard whitespace-only reasoning content (e.g. from <think></think> prefill)
@@ -359,16 +381,13 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     bool is_arg_string_value = node.tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE;
 
     if (is_tool) {
+        flush_complete_pending_tool();
         in_tool_node         = true;
         current_tool_partial = node.is_partial;
     }
 
     if (is_tool_open) {
-        if (!is_partial && pending_tool_call.has_value() && !pending_tool_call->name.empty() &&
-            !current_tool_partial && current_tool_args_complete_json &&
-            !closing_quote_pending && json_brace_depth(pending_tool_call->arguments) == 0) {
-            result.tool_calls.push_back(pending_tool_call.value());
-        }
+        flush_complete_pending_tool();
         pending_tool_call               = common_chat_tool_call();
         current_tool                    = &pending_tool_call.value();
         arg_count                       = 0;

@@ -35,6 +35,9 @@ class common_chat_peg_mapper {
       // Returns a reference to the active argument destination string.
       // Before tool_name is known, writes go to args_buffer; after, to current_tool->arguments.
       std::string & args_target();
+      // Flushes a completed pending_tool_call on finish() (!is_partial) when no TOOL_CLOSE fired,
+      // or drops it if incomplete, resetting per-tool parser state.
+      void flush_complete_pending_tool();
 };
 
 class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {

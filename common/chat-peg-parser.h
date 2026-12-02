@@ -11,7 +11,8 @@ class common_chat_peg_mapper {
   public:
     common_chat_msg & result;
 
-    common_chat_peg_mapper(common_chat_msg & msg) : result(msg) {}
+    common_chat_peg_mapper(common_chat_msg & msg, bool is_partial = true)
+        : result(msg), is_partial(is_partial) {}
 
     virtual ~common_chat_peg_mapper() = default;
 
@@ -21,7 +22,11 @@ class common_chat_peg_mapper {
     virtual std::string normalize_container_value(const std::string & input);
   private:
       // Tool call handling state
-      std::optional<common_chat_tool_call> pending_tool_call;  // Tool call waiting for name
+      bool                                 is_partial                      = true;
+      bool                                 in_tool_node                    = false;
+      bool                                 current_tool_partial            = false;
+      bool                                 current_tool_args_complete_json = false;
+      std::optional<common_chat_tool_call> pending_tool_call;  // Tool call waiting for name or close
       common_chat_tool_call *              current_tool          = nullptr;
       int                                  arg_count             = 0;
       bool                                 closing_quote_pending = false;

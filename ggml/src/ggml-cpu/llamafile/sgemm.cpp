@@ -4188,6 +4188,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }
+        if (Btype == GGML_TYPE_F32) {
+            tinyBLAS<4, float32x4_t, float32x4_t, ggml_bf16_t, float, float> tb{ params, k,
+                (const ggml_bf16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc};
+            return tb.matmul(m, n);
+        }
 #elif defined(__MMA__)
         if (k % 8) {
             return false;
@@ -4203,7 +4210,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             tb.matmul(m, n);
             return true;
         }
-#elif defined(__riscv_zvfbfwma)
+#elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
         if (Btype == GGML_TYPE_BF16) {
             #if LMUL == 1
                 tinyBLAS_RVV<vfloat32m1_t, vbfloat16mf2_t, ggml_bf16_t, ggml_bf16_t, float> tb{ params,

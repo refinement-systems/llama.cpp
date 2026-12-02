@@ -8876,6 +8876,25 @@ static void test_peg_truncated_tool_call() {
         const auto & final_msg = session.finish();
         assert_equals(size_t(0), final_msg.tool_calls.size());
     }
+
+    // 6. Formats with TOOL wrapping TOOL_OPEN and no TOOL_CLOSE (functionary-v3.2):
+    // finish() preserves a complete Tool 1 when Tool 2 is truncated before closing JSON
+    {
+        auto fn_tmpls = read_templates("models/templates/meetkai-functionary-medium-v3.2.jinja");
+        common_chat_templates_inputs fn_inputs;
+        fn_inputs.messages              = { message_user };
+        fn_inputs.tools                 = str_tool;
+        fn_inputs.parallel_tool_calls   = true;
+        fn_inputs.add_generation_prompt = true;
+
+        common_chat_session session(fn_tmpls.get(), nullptr, fn_inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "get_weather\n{\"city\":\"Paris\"}get_weather\n{\"city\":\"Lon")));
+        assert_equals(size_t(1), msg.tool_calls.size());
+        assert_equals(std::string("get_weather"), msg.tool_calls[0].name);
+        auto parsed = json::parse(msg.tool_calls[0].arguments);
+        assert_equals(std::string("Paris"), parsed.at("city").get<std::string>());
+    }
 }
 
 int main(int argc, char ** argv) {

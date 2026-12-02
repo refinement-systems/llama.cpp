@@ -8801,6 +8801,83 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_peg_truncated_tool_call() {
+    auto tmpls = read_templates("models/templates/LFM3.jinja");
+    const auto str_tool = common_chat_tools_parse_oaicompat(json::parse(R"([
+        {"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string"}
+                },
+                "required": ["city"]
+            }
+        }}
+    ])"));
+
+    common_chat_templates_inputs inputs;
+    inputs.messages              = { message_user };
+    inputs.tools                 = str_tool;
+    inputs.parallel_tool_calls   = true;
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = true;
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
+
+    // 1. finish() on output truncated mid-string-parameter must drop incomplete tool call
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "checking</think><tool_call>\n<function=get_weather>\n<parameter=city>\nPar")));
+        assert_equals(std::string("checking"), msg.reasoning_content);
+        assert_equals(size_t(0), msg.tool_calls.size());
+    }
+
+    // 2. finish() on output truncated after </parameter> but before </function> must drop incomplete tool call
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "checking</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n")));
+        assert_equals(size_t(0), msg.tool_calls.size());
+    }
+
+    // 3. finish() on output truncated right after <function=...> with no parameters must drop incomplete tool call
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "checking</think><tool_call>\n<function=get_weather>\n")));
+        assert_equals(size_t(0), msg.tool_calls.size());
+    }
+
+    // 4. finish() keeps complete first tool call and drops second truncated tool call
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "checking</think>"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nLon")));
+        assert_equals(size_t(1), msg.tool_calls.size());
+        assert_equals(std::string("get_weather"), msg.tool_calls[0].name);
+        assert_equals(std::string(R"({"city":"Paris"})"), msg.tool_calls[0].arguments);
+        // Must be valid JSON
+        auto parsed = json::parse(msg.tool_calls[0].arguments);
+        assert_equals(std::string("Paris"), parsed.at("city").get<std::string>());
+    }
+
+    // 5. feed() (is_partial == true) still exposes streaming deltas, while finish() drops incomplete call
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & partial_msg = session.feed(common_chat_input(std::string(
+            "checking</think><tool_call>\n<function=get_weather>\n<parameter=city>\nPar")));
+        assert_equals(size_t(1), partial_msg.tool_calls.size());
+        assert_equals(std::string("get_weather"), partial_msg.tool_calls[0].name);
+        const auto & final_msg = session.finish();
+        assert_equals(size_t(0), final_msg.tool_calls.size());
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -8889,6 +8966,7 @@ int main(int argc, char ** argv) {
         test_prompt_parts();
         test_chat_session();
         test_chat_json_depth();
+        test_peg_truncated_tool_call();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);

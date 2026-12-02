@@ -324,8 +324,8 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     logit_history.resize(tokens.size());
     prob_history.resize(tokens.size());
 
-    if (params.ppl_stride <= 0) {
-        LOG_ERR("%s: stride is %d but must be greater than zero!\n",__func__,params.ppl_stride);
+    if (params.ppl_stride <= 0 || params.ppl_stride >= n_ctx) {
+        LOG_ERR("%s: stride is %d but must be > 0 and < n_ctx (%d)!\n", __func__, params.ppl_stride, n_ctx);
         return {tokens, -1, logit_history, prob_history};
     }
 
@@ -2005,11 +2005,34 @@ int llama_perplexity(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.ppl_stride >= n_ctx) {
+        LOG_ERR("%s: '--ppl-stride' (%d) must be < '--ctx-size' (%d)\n", __func__, params.ppl_stride, n_ctx);
+        return 1;
+    }
+
+    llama_backend_init();
+    llama_numa_init(params.numa);
+
+    const int32_t n_batch_req = params.n_batch;
+
     if (params.hellaswag || params.winogrande || params.multiple_choice) {
         params.n_parallel = std::max(4, params.n_parallel);
         params.kv_unified = true;
     } else { // Perplexity & KL divergence
         params.n_parallel = std::max(1, params.n_batch / n_ctx);
+        if (params.n_parallel > 1 && !params.kv_unified && !params.model.get_paths().empty()) {
+            auto mparams_probe = llama_model_default_params();
+            mparams_probe.vocab_only = true;
+            mparams_probe.n_gpu_layers = 0;
+            if (auto * probe_model = common_model_load(params.model.get_paths(), mparams_probe)) {
+                if (llama_model_is_recurrent(probe_model) || llama_model_is_hybrid(probe_model)) {
+                    LOG_WRN("%s: clamping n_parallel from %d to 1 (and n_batch from %d to %d) for recurrent/hybrid model with kv_unified=false (-c %d < -b %d)\n",
+                            __func__, params.n_parallel, n_batch_req, std::min(n_batch_req, n_ctx), n_ctx, n_batch_req);
+                    params.n_parallel = 1;
+                }
+                llama_model_free(probe_model);
+            }
+        }
     }
     params.n_ctx = params.n_parallel * n_ctx;
     params.n_batch = std::min(params.n_batch, params.n_ctx);
@@ -2019,9 +2042,6 @@ int llama_perplexity(int argc, char ** argv) {
                 params.n_ctx, params.n_ctx + params.ppl_stride/2);
         params.n_ctx += params.ppl_stride/2;
     }
-
-    llama_backend_init();
-    llama_numa_init(params.numa);
 
     // load the model and apply lora adapter, if any
     auto llama_init = common_init_from_params(params);

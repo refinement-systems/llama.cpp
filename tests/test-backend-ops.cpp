@@ -1480,8 +1480,12 @@ struct test_case {
         bool supported = true;
         std::string unsupported_str;
         for (ggml_backend_t backend : {backend1, backend2}) {
+            const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+            const bool is_cuda_reg = strcmp(reg_name, "CUDA") == 0;
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
-                if (!ggml_backend_supports_op(backend, t)) {
+                // ggml_cuda_mul_mat_id asserts src1->type == GGML_TYPE_F32 without reporting it in supports_op
+                const bool cuda_non_f32_mul_mat_id = is_cuda_reg && t->op == GGML_OP_MUL_MAT_ID && t->src[1]->type != GGML_TYPE_F32;
+                if (!ggml_backend_supports_op(backend, t) || cuda_non_f32_mul_mat_id) {
                     supported = false;
                     if (unsupported_str.empty()) {
                         unsupported_str = std::string(ggml_backend_name(backend));

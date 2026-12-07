@@ -350,6 +350,183 @@ static void test_reasoning_budget_end_match() {
     fprintf(stderr, "  Test 'matched end sequence' passed\n");
 }
 
+static void apply_logits(struct llama_sampler * sampler, std::vector<llama_token_data> & cur, llama_token max_token) {
+    cur.clear();
+    const size_t n_vocab = (size_t) max_token + 1;
+    for (size_t i = 0; i < n_vocab; i++) {
+        cur.emplace_back(llama_token_data{(llama_token) i, logf((float) (i + 1)), 0.0f});
+    }
+    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+}
+
+static void test_reasoning_budget_no_rearm_when_exhausted() {
+    const std::vector<llama_token> start  = {100};
+    const std::vector<llama_token> end    = {101};
+    const std::vector<llama_token> forced = {102, 101};
+
+    // Case A: budget > 0 exhausted -> FORCING -> DONE masks single-token <think> and does not re-arm
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 2, REASONING_BUDGET_IDLE);
+
+        llama_sampler_accept(sampler, 100); // COUNTING, remaining=2
+        llama_sampler_accept(sampler, 50);  // remaining=1
+        llama_sampler_accept(sampler, 51);  // remaining=0 -> FORCING
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+        GGML_ASSERT(get_forced_token(sampler, 102) == 102);
+        llama_sampler_accept(sampler, 102);
+        GGML_ASSERT(get_forced_token(sampler, 102) == 101);
+        llama_sampler_accept(sampler, 101);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        std::vector<llama_token_data> cur;
+        apply_logits(sampler, cur, 102);
+        GGML_ASSERT(cur[100].logit == -INFINITY && "single-token start tag must be masked after exhaustion");
+        GGML_ASSERT(std::isfinite(cur[50].logit) && "normal tokens must remain unmasked");
+        GGML_ASSERT(std::isfinite(cur[101].logit) && "end tag must remain unmasked");
+
+        // Even if the start token is fed externally, DONE must not re-arm
+        llama_sampler_accept(sampler, 100);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        // Guard: if only banned tokens remain finite, do not mask all candidates
+        std::vector<llama_token_data> only_banned = {
+            llama_token_data{50, -INFINITY, 0.0f},
+            llama_token_data{100, 1.0f, 0.0f},
+        };
+        llama_token_data_array only_banned_p = { only_banned.data(), only_banned.size(), -1, false };
+        llama_sampler_apply(sampler, &only_banned_p);
+        GGML_ASSERT(std::isfinite(only_banned[1].logit) && "must not mask the sole remaining finite candidate");
+
+        llama_sampler_free(sampler);
+    }
+
+    // Case B: budget == 0 -> FORCING -> DONE masks start tag and does not re-arm
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 0, REASONING_BUDGET_IDLE);
+
+        llama_sampler_accept(sampler, 100); // FORCING immediately
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+        llama_sampler_accept(sampler, 102);
+        llama_sampler_accept(sampler, 101);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        std::vector<llama_token_data> cur;
+        apply_logits(sampler, cur, 102);
+        GGML_ASSERT(cur[100].logit == -INFINITY && "start tag must be masked after budget=0 DONE");
+        GGML_ASSERT(std::isfinite(cur[50].logit));
+
+        llama_sampler_accept(sampler, 100);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        llama_sampler_free(sampler);
+    }
+
+    // Case C: natural close leaves remaining > 0 (not masked), second block exhausts -> masked
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 3, REASONING_BUDGET_IDLE);
+
+        llama_sampler_accept(sampler, 100); // COUNTING, remaining=3
+        llama_sampler_accept(sampler, 50);  // remaining=2
+        llama_sampler_accept(sampler, 101); // natural close -> DONE with remaining=2
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        std::vector<llama_token_data> cur;
+        apply_logits(sampler, cur, 102);
+        GGML_ASSERT(std::isfinite(cur[100].logit) && "start tag must remain allowed while remaining > 0");
+
+        llama_sampler_accept(sampler, 100); // re-arms with remaining=2 (not 3)
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+        llama_sampler_accept(sampler, 60);  // remaining=1
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+        llama_sampler_accept(sampler, 61);  // remaining=0 -> FORCING
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+        llama_sampler_accept(sampler, 102);
+        llama_sampler_accept(sampler, 101); // DONE with remaining=0
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        apply_logits(sampler, cur, 102);
+        GGML_ASSERT(cur[100].logit == -INFINITY && "start tag must be masked once multi-block budget exhausts");
+
+        llama_sampler_free(sampler);
+    }
+
+    fprintf(stderr, "  Test 'no rearm when exhausted' passed\n");
+}
+
+static void test_reasoning_budget_multi_token_start_exhausted() {
+    const std::vector<llama_tokens> start  = {{110, 111}};
+    const std::vector<llama_tokens> end    = {{101}};
+    const std::vector<llama_token>  forced = {102, 101};
+
+    auto * sampler = common_reasoning_budget_init(nullptr, start, end, forced, 1, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 110);
+    llama_sampler_accept(sampler, 111); // COUNTING, remaining=1
+    llama_sampler_accept(sampler, 50);  // remaining=0 -> FORCING
+    llama_sampler_accept(sampler, 102);
+    llama_sampler_accept(sampler, 101); // DONE, remaining=0
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    // At state 0, prefix token 110 is allowed
+    std::vector<llama_token_data> cur;
+    apply_logits(sampler, cur, 115);
+    GGML_ASSERT(std::isfinite(cur[110].logit) && "prefix token 110 should remain allowed");
+    GGML_ASSERT(std::isfinite(cur[111].logit) && "second token 111 should be allowed when prefix not active");
+
+    // After accepting prefix token 110, completion token 111 must be masked to -INFINITY
+    llama_sampler_accept(sampler, 110);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+    apply_logits(sampler, cur, 115);
+    GGML_ASSERT(cur[111].logit == -INFINITY && "completion token 111 must be masked after prefix 110");
+    GGML_ASSERT(std::isfinite(cur[110].logit));
+    GGML_ASSERT(std::isfinite(cur[50].logit));
+
+    // Even if 111 is accepted externally, sampler stays DONE
+    llama_sampler_accept(sampler, 111);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'multi-token start suppressed when exhausted' passed\n");
+}
+
+static void test_reasoning_budget_reset_restores_budget() {
+    const std::vector<llama_token> start  = {100};
+    const std::vector<llama_token> end    = {101};
+    const std::vector<llama_token> forced = {102, 101};
+
+    auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 2, REASONING_BUDGET_IDLE);
+
+    llama_sampler_accept(sampler, 100);
+    llama_sampler_accept(sampler, 50);
+    llama_sampler_accept(sampler, 51); // FORCING
+    llama_sampler_accept(sampler, 102);
+    llama_sampler_accept(sampler, 101); // DONE, remaining=0
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+    std::vector<llama_token_data> cur;
+    apply_logits(sampler, cur, 102);
+    GGML_ASSERT(cur[100].logit == -INFINITY);
+
+    llama_sampler_reset(sampler);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_IDLE);
+
+    apply_logits(sampler, cur, 102);
+    GGML_ASSERT(std::isfinite(cur[100].logit) && "reset() must unmask start tag");
+
+    llama_sampler_accept(sampler, 100); // COUNTING with full budget=2
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    llama_sampler_accept(sampler, 50);  // remaining=1
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    llama_sampler_accept(sampler, 51);  // remaining=0 -> FORCING
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+    llama_sampler_free(sampler);
+    fprintf(stderr, "  Test 'reset restores full budget' passed\n");
+}
+
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
 static void test_utf8_boundary_detection() {
@@ -454,11 +631,10 @@ int main(void) {
     }
 
     // Test 6: Multi-block thinking. First block ends naturally at i=2, second
-    // start tag at i=3 re-arms the budget, which then exhausts at i=5.
-    // Regression: before this fix, DONE absorbed all subsequent tokens and a
-    // second <think> block ran unbudgeted.
-    // Flow: i=0 accept(100)->COUNTING rem=2; i=1 accept(50)->rem=1;
-    //       i=2 accept(101)->end_matcher matches, DONE;
+    // start tag at i=3 re-arms using the remaining budget (not resetting to budget),
+    // which then exhausts at i=5.
+    // Flow: i=0 accept(100)->COUNTING rem=3; i=1 accept(50)->rem=2;
+    //       i=2 accept(101)->end_matcher matches, DONE (rem=2);
     //       i=3 accept(100)->re-arm, COUNTING rem=2;
     //       i=4 accept(60)->rem=1; i=5 accept(61)->rem=0->FORCING;
     //       i=6 apply()->forces token[0]=102, accept(62)->force_pos=1, stay FORCING;
@@ -469,10 +645,10 @@ int main(void) {
         const std::vector<llama_token> forced = {102, 101};
         const std::vector<llama_token> sequence = {100, 50, 101, 100, 60, 61, 62, 63};
 
-        test_reasoning_budget("multi-block re-arms budget after DONE", sequence, {start}, {end}, forced,
-            2,      // budget of 2 tokens (per block)
+        test_reasoning_budget("multi-block deducts remaining budget without reset", sequence, {start}, {end}, forced,
+            3,      // total budget of 3 tokens across blocks
             REASONING_BUDGET_IDLE,
-            6,      // forcing starts at i=6 (after second block exhausts at i=5)
+            6,      // forcing starts at i=6 (after 1 + 2 = 3 tokens total)
             7);     // forcing continues through i=7
     }
 
@@ -511,8 +687,11 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_no_rearm_when_exhausted();
+    test_reasoning_budget_multi_token_start_exhausted();
+    test_reasoning_budget_reset_restores_budget();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (15 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
